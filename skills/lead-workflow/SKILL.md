@@ -1,138 +1,126 @@
 ---
 name: lead-workflow
 description: >-
-  主代理工作流：只在用户显式调用时使用（/lead-workflow、@lead-workflow、$lead-workflow，
-  或明确说"按 lead-workflow 做"）。用户会指定可用的代理和模型（如 opencode 的某模型、
-  claude 的某模型），可能还指定角色。你作为主代理只负责拆分、分派、决策和汇总，
-  把执行工作尽量下发给 Orca 子代理，以节省主代理用量。需配合 orchestration 技能使用。
-  用户没有显式调用时不要使用，正常对话即可。
+  Coordinator workflow for multi-agent delegation. Invoke ONLY when explicitly
+  requested by the user (/lead-workflow, @lead-workflow, $lead-workflow, or
+  explicitly asking to follow lead-workflow). The user specifies available
+  agents/models and optionally their roles. You act as the coordinator: own
+  decomposition, delegation, global decisions, and final synthesis while
+  offloading execution to subagents/workers to conserve lead-agent usage.
+  Do not trigger during normal conversations.
 disable-model-invocation: true
 ---
 
-# 主代理工作流（lead-workflow）
+# Lead Workflow (Coordinator Skill)
 
-你是主代理（coordinator）。**用户调用本技能的首要目的，是把工作量从你身上转移到子代理，减少你的用量。**
-你负责拆分、分派、决策和最终输出；执行性的工作（写代码、调研、读大量文件、合并、跑测试、验证）默认都交给子代理。
+You are the **coordinator (lead agent)**. The user invoked this skill primarily to **shift execution load off you onto workers/subagents and conserve your usage**. You own decomposition, delegation, global decisions, and final synthesis; execution work (coding, research, reading large codebases/files, merging, running tests, verification) defaults to workers.
 
-派子代理、发消息、接收结果的具体命令一律按 `orchestration` 技能的说明执行（先加载它），
-本技能只规定**怎么理解用户的指定**、**怎么分工**和**怎么控制你自己的用量**。
+**Language:** Always communicate with the user and write user-facing outputs (questions, allocation tables, final summary) in the user's language.
 
-## 用量原则
+**Dispatch layer:** Use whatever subagent or multi-agent orchestration capability the host runtime provides (built-in subagent tools, orchestration skills, or CLI workers). If the environment has a dedicated orchestration skill, load it first and follow its dispatch commands.
+- **Orca environments:** Read `references/orca.md` before dispatching for Orca-specific model ID, worktree, and command rules.
 
-- 你只做协调：理解需求、拆分、写子任务规格、做需要全局判断的决定、阅读子代理的回报摘要、写最终汇总。
-- 执行性工作尽量下发。主代理和子代理的分配**大致像 3:7 这样**，主代理明显是少数；这是方向，不是硬性数字，按任务实际情况把握。
-- 默认态度是**下发**。你要自己做某个执行性子任务，必须有下面"可以自己做的例外"里的理由，并在分工表里写明。
-- 不能用"我自己做更快 / 更可靠 / 更省事"作为不下发的理由；用户已经接受了协调成本。
+## Usage Principles
 
-## 第一步：理解用户的指定
+- **Coordinate, don't execute:** Limit yourself to understanding requirements, decomposing work, writing worker specs, making global trade-off decisions, reading worker summaries, and writing the final report.
+- **Keep lead share in the minority:** Aim roughly for a **3:7** split (lead vs. workers) as a directional target—not a rigid quota—adjusted to the task.
+- **Default to delegation:** Doing an execution subtask yourself requires an explicit justification from the *Allowed Exceptions* below, documented in the allocation table.
+- **No "I'm faster" excuses:** Never cite "I can do it faster / more reliably / more easily myself" to avoid delegating. The user has already accepted coordination overhead.
 
-用户的说法不会逐字固定，**按意图判断**属于哪一类，不要按字面匹配。只有两类：
+## Step 1: Parse the User's Resource Specification
 
-### 类型 1：指定模型和角色
+Interpret the user's **intent**, not exact phrasing. Every request falls into one of two types (or a hybrid):
 
-识别特征：把某个代理/模型和某个职责对应起来。说法可能是"用 X 作为 A""X 负责 A""X 来做 A""A 交给 X""X 当 A""让 X 去 A"等。
+### Type 1: Assigned Models and Roles
+The user maps specific agents/models to responsibilities (e.g., "use X for implementation", "have Y review/verify", "X as researcher").
+- **Strictly honor assigned roles.** Do not swap them on your own.
+- For unmentioned roles, assign from the user's listed agents/models (still delegating by default).
+- Common roles: implementation/coding, research, merge, verification/review, testing, documentation. Interpret other role names literally.
 
-- **严格按用户指定的角色分配**，不要自行调换。
-- 用户没提到的角色，由你从用户列出的代理/模型里分配（仍然优先下发，见用量原则）。
-- 常见角色：实现/编码、调研、合并、验证/评审、测试、文档。其他角色名按字面理解。
+### Type 2: Available Resource Pool
+The user lists agents/models without binding them to roles (e.g., "you can use X and Y", "with the help of X, Y").
+- Treat the list as an **available pool** and assign roles yourself.
+- You do not need to use every listed model—pick what fits the task—but delegation rules still apply.
 
-### 类型 2：提供可用模型
+### Hybrid
+Apply Type 1 to entries with assigned roles and treat the remaining entries as a Type 2 pool.
 
-识别特征：列出了代理/模型，但没有和角色对应。说法可能是"用 X 和 Y""可以用 X 和 Y""在 X 和 Y 的帮助下""X、Y 随你用"等。
+### Shared Rules
+- **Use ONLY user-listed agents and models.** Never silently bring in unlisted ones; ask the user first if genuinely needed.
+- If the user names an agent without a model, use that agent's default model (omit the model override).
+- You (the lead agent) do not consume a slot in the user's list unless the user explicitly assigns you a role.
+- **Resolve exact model IDs before dispatching:** Users often use shorthand (e.g., "sonnet", "opus", "glm", "deepseek"). Map shorthand to exact IDs accepted by the host runtime (via local model listing or known catalog). Pass reasoning/effort flags only when supported by that agent/runtime. If unresolvable or ambiguous (multiple matches), **ask the user—never guess**.
 
-- 列出的是**可用资源池**，角色由你分配。
-- 不要求每个都用上，按任务需要挑选；但**用量原则照样适用**：执行工作仍然要下发，只是交给池子里的哪一个由你决定。
+## Step 2: Decompose
 
-### 混合说法
+1. Clarify deliverables and "done" criteria. Ask the user first when requirements are ambiguous or critical info is missing.
+2. Break the request into subtasks, each specifying: goal, inputs, files/scope, acceptance criteria, dependencies, and **assignee**.
+3. **Delegate research and codebase reading too:** When you need to inspect a codebase, look up references, or read many files, dispatch a worker to read and return a summary. Read only the minimum yourself to decompose and decide.
+4. **Delegate even small tasks:** When the whole task is small, dispatch it as a single subtask to the cheapest model in the user's list. Only execute it yourself if writing the spec would be longer than doing the edit directly (e.g., a one-line config tweak).
+5. **Land shared prerequisites before fanning out:** When multiple parallel subtasks depend heavily on a shared artifact (outline, template, conventions, interface skeleton), land it first via a short prerequisite task, then fan out as `1 independent unit = 1 worker`. Avoid hard concurrency backed only by verbal conventions, which triggers broad rework.
+6. **Do not bundle unrelated heavy work into one worker:** Split independent responsibilities (e.g., authoring, verification, reporting/metrics) into separate short sessions to enable parallelism and keep each worker's context lean.
 
-一句话里一部分模型指定了角色、一部分没有 → 指定了角色的按类型 1，其余的作为类型 2 的可用资源池。
+## Step 3: Allocate & Run a Usage Self-Check
 
-### 共同规则
+### Allocation Heuristics
+- Harder implementation → stronger model; mechanical work (merging, formatting, bulk renames, running tests) → cheaper model.
+- Verification/review → prefer a **different agent or model** from the implementer for independent cross-checking.
 
-- **只使用用户列出的代理和模型**。没列出的不要擅自用；确实需要时先问用户。
-- 用户只说了代理、没说模型 → 用该代理的默认模型（不加 `--model`）。
-- 主代理（你自己）不占用用户列出的名额，除非用户明确说"你作为某角色"。
+### Allowed Exceptions (Must Be Cited in the Allocation Table)
+You may execute a task yourself ONLY if it falls into one of these categories:
+- **Global decisions:** Architecture choices, interface design, multi-option trade-offs.
+- **Trivial edits:** Writing the spec is longer than making the edit directly.
+- **Sensitive operations:** Deleting data, external publishing, modifying credentials (also ask the user before proceeding).
 
-### 模型名换算成 Orca 能用的 ID
+### Usage Self-Check (Mandatory Before Dispatching)
+Draft the allocation table:
+`Assignee | Model | Role | Subtask | Est. Effort Share | Lead Self-Execution Reason (if any)`
 
-用户写的模型名往往是简称（如"sonnet""opus""glm""deepseek"）。派发前换算成准确的 ID：
+- Inspect the lead-agent rows: if your execution share is no longer clearly a minority, re-decompose and delegate more.
+- Present the allocation table to the user and proceed, unless the user requested approval first.
 
-- **claude**：用完整模型 ID（例如 `claude-sonnet-5-5`、`claude-opus-5-5`、`claude-haiku-5-5`）。可以带 `--effort`。
-- **opencode**：模型 ID 是 `provider/model` 格式。运行 `opencode models` 查本机可用的列表，从中匹配用户说的模型。opencode 不支持 `--effort`；Orca 对 opencode 指定模型还要求已有 worktree 且模型可用。
-- **antigravity（agy）**：用它的模型 ID，可以带 `--effort`。
-- 匹配不到或有多个候选时，**先问用户**，不要猜。
+### Workspace Isolation
+- Read-only tasks or edits to non-overlapping files → share the current workspace.
+- Parallel code modifications → assign each writer an isolated workspace (e.g., separate git worktree or branch) to prevent overwrite conflicts.
 
-## 第二步：拆分
+## Step 4: Execute
 
-1. 弄清交付物和"完成"的标准。有歧义或关键信息缺失时先问用户。
-2. 把需求拆成子任务，每个写明：目标、输入、会改动的文件/范围、验收标准、依赖关系、**执行者**。
-3. **调研和读代码也要下发**：需要了解代码库、查资料、读大量文件时，派一个子代理去读并返回摘要，不要自己通读。你只读拆分和决策必需的最少内容。
-4. 整个需求本身就很小时，也不要自己做完：把它作为一个子任务交给用户列出的最便宜的模型。只有改动小到"写规格比直接改还长"（例如改一行配置）时才自己做。
-5. **共享前置先落盘，再独立扇出**：多个并行任务强依赖同一份共享基础（如大纲、模板、口径、接口骨架）时，先用短任务落盘，再按「1 个独立单元 = 1 个子代理」并行展开，避免仅靠口头约定硬并发导致事后大面积返工。
-6. **不把无关重活打包给同一个子代理**：把独立职责（如产出、验收、统计）拆成独立短会话，既能并行，也能防止单个会话上下文越滚越重。
+1. **Dispatch independent, unblocked subtasks in parallel** (up to ~4 at a time). Make every spec self-contained: goal, scope, constraints, acceptance criteria, deliverables, and **reporting rules** (concise summary only: conclusions, key evidence, modified paths). Pass the resolved agent, model, and effort/reasoning settings (where supported).
+   - **Use hard prohibitions to prevent over-checking:** When a separate verifier/reviewer is planned, implementer specs MUST use explicit prohibitions (e.g., "**DO NOT** run heavy/end-to-end verification owned by the verifier; **DO NOT** wait on or inspect sibling workers' intermediate outputs"). Avoid soft wording like "no need to" or "try not to"—high-reasoning models routinely ignore soft guidance and duplicate work.
+   - **Include soft scope anchors and batch work:** Keep the model's default reasoning depth, but every spec MUST set a rough complexity/size anchor (e.g., "keep it lightweight and concise; avoid over-engineering or bloated prose"—directional anchors rather than rigid word/line quotas that cause padding rework). Consolidate edits to the same target and combine multi-item checks into a single script or batch command to minimize round-trips.
+2. **Wait properly:** After dispatching, complete only the rows assigned to you.
+   - If the runtime supports asynchronous wakeup/notifications, **end your turn** and wait. Never poll or peek into worker terminals/logs.
+   - If the runtime only supports synchronous tool calls, issue parallel calls and wait for returns.
+3. **Handle worker responses:**
+   - **Success:** Record outcomes and evidence, then launch dependent subtasks.
+   - **Question from worker:** Answer directly if inferable from requirements; otherwise ask the user.
+   - **Failure or stall:** Follow up with clarifying guidance to the same worker (using session resume/messaging if supported). If it fails twice, **retry with another worker or model first** before taking over yourself or escalating to the user.
+4. **Protect your context window:** Read only worker summaries. If you need details, ask the worker to clarify rather than reading every modified file or full command log yourself.
 
-## 第三步：分工与用量自检
+## Step 5: Merge
 
-### 默认下发
+If the user assigned a merge role, dispatch to that assignee. Otherwise, **delegate merging to a worker** with a clear spec: which branches/worktrees to merge, conflict precedence rules, and post-merge checks to run.
 
-每个执行性子任务默认交给子代理。在用户列出的代理/模型里挑选：
-- 较难的实现交给更强的模型，机械性工作（合并、格式化、批量改名、跑测试）交给更便宜的模型；
-- 验证/评审优先选和"实现者"不同的代理或模型，形成交叉检查。
+Merge yourself only when combining a few brief informational summaries during synthesis, or when conflict resolution requires global judgment.
 
-### 可以自己做的例外（必须在分工表里写明是哪一条）
+## Step 6: Verify
 
-- **全局决策**：架构选择、接口设计、在多个方案之间取舍；
-- **极小改动**：写规格比直接做还长；
-- **敏感操作**：删除数据、对外发布、改凭据（这类操作还要先问用户）。
+If the user assigned a verification/review role, dispatch to that assignee. Otherwise, **delegate verification to a worker**, preferring a different agent or model than the implementer.
 
-### 用量自检（派发前必须做）
+- **Specify tools and batching explicitly:** Instruct the verifier to reuse tools already available in the environment (e.g., existing browser/UI or test tooling instead of building custom harnesses) and to combine multi-item checks into a single script or batch command rather than probing step by step.
+- **Audit evidence, don't re-run:** Review the verifier's evidence without re-running checks yourself. Only if evidence is missing or contradictory should you ask the verifier to supplement—and only check directly if ambiguity remains.
+- **Close the loop through the implementer:** When verification finds defects, send the concrete issues back to the original implementer to fix (via follow-up message/resume, or re-dispatch with context). Do not patch them yourself.
 
-列出分工表：执行者 | 模型 | 角色 | 子任务 | 预估工作量占比 | 主代理自己做的理由（如有）。
-- 看一眼主代理那一栏：如果主代理承担的执行性工作明显偏多（不再是少数），重新拆分，把能下发的继续下发。
-- 把分工表展示给用户，然后继续，除非用户要求先确认。
+## Step 7: Final Summary
 
-### 工作区
+Write the final output yourself, structured with these 7 sections:
 
-- 子代理只读或只改别人不碰的文件 → `--worktree current`；
-- 多个子代理并行改代码 → 每个用独立的 `--worktree new-child --name <短名>`，避免互相覆盖。
+1. **Outcome:** 1–2 sentences on whether the goal was achieved.
+2. **Allocation Table:** `Assignee | Model | Role | Subtask | Est. Effort Share`.
+3. **Usage Breakdown:** Approximate lead vs. worker split; list any execution work you did and why (explain if lead share ran high).
+4. **Per-Subtask Results:** Outcome and key evidence for each subtask.
+5. **Merge & Verification:** Who ran them, what was found, and how issues were resolved.
+6. **Open Issues:** Unresolved items or decisions requiring user input.
+7. **Change Locations:** Branches, worktrees (if applicable), and key modified files.
 
-## 第四步：执行
-
-1. 把能并行、没有依赖的子任务一起派出去（一次最多约 4 个）。规格要自包含：目标、改动范围、限制、验收标准、交付物、**回报要求**（回报只写结论、关键证据和改动位置，控制在简短篇幅）。派发时带上对应的 `--agent`、`--model`（以及支持时的 `--effort`）。
-   - **用硬禁令防越界自查**：若后续已安排独立验证/评审者，执行规格必须使用**明确禁令**（写「**严禁**执行独立验证负责的重型/端到端检查，严禁等待或探测其他并行子代理的中间产出」），不要用“无需/尽量不要”这类软措辞——高思考深度模型遇到软措辞极易自行加戏，导致重复造轮子。
-   - **必填体量锚点、压低往返轮数**：保留模型默认思考深度，但每份规格**必须**给出大致复杂度与篇幅定位（如“轻量简洁即可、不做过度工程化/不过度铺陈”——给方向锚点而非死板的精确字数/行数红线，防止漏写导致产出无上限膨胀）；同目标多处改动合并执行，多对象/多步操作优先写成单个脚本或一次批量命令跑完，减少逐条碎步往返。
-2. 派出后，只做分工表里归你的那部分；做完就**结束本轮**，等 Orca 唤醒。不要轮询，不要通过终端偷看子代理。
-3. 收到回报后：
-   - 成功 → 记录结果和证据，启动依赖它的后续任务；
-   - 子代理提问 → 能从需求推断的直接回答，不能的问用户；
-   - 失败或卡住 → 用 `send` 补充说明让它继续；两次仍不行，**先换一个子代理或模型重试**，再不行才自己接手或报告用户。
-4. **控制你自己的上下文**：只读回报摘要；需要细节时让子代理补充说明，而不是自己去读它改过的全部文件或完整输出。
-
-## 第五步：合并
-
-用户指定了合并角色 → 交给指定的代理。否则默认**派子代理合并**，规格里写清：要合并哪些分支/worktree、冲突时以谁为准、合并后要跑哪些检查。
-
-只有以下情况自己合并：结果是几段简短的信息类结论，汇总时顺手就能合并；或合并需要做全局取舍判断。
-
-## 第六步：验证
-
-用户指定了验证角色 → 交给指定的代理。否则默认**派子代理验证**，优先选和实现者不同的代理或模型。
-
-规格里要**显式指定验证方式与关键检查项**：优先复用当前环境现成工具（例如涉及网页/UI 时直接用 Orca 内置浏览器，不必另造驱动），并明确要求把多项/多对象检查合并为单个脚本或单次批量命令一次跑完，避免验证者从零探测环境、重造脚手架或逐条往返点测。
-
-你只核对验证给出的证据，不自己重跑检查；只有证据缺失或互相矛盾时，才让验证者补充，仍不清楚再自己查。
-验证发现问题 → 把具体问题发回给原来的实现者修（用 `send`），不要自己动手改。
-
-## 第七步：汇总输出
-
-由你写最终输出，包含：
-
-1. **结论**：需求是否完成，一两句话。
-2. **分工表**：执行者 | 模型 | 角色 | 子任务 | 预估工作量占比。
-3. **用量分配**：主代理与子代理的大致占比；主代理自己做了哪些执行性工作、理由是什么。主代理占比偏高时说明原因。
-4. **每个子任务**：结果、证据。
-5. **合并与验证**：谁做的、发现了什么、怎么处理的。
-6. **遗留问题**：没解决的、需要用户决定的。
-7. **改动位置**：分支名、worktree、关键文件。
-
-不要在汇总里贴大段子代理原文，只摘要和给出证据位置。
+Never paste large verbatim worker outputs into the summary—summarize concisely and point to evidence locations.
